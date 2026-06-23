@@ -1,3 +1,21 @@
+"""
+Latent feature-map visualization utilities for TripoSplat.
+
+The latent tensor has shape [1, T, C] where:
+  T = 8192 tokens  (the learned 3D representation)
+  C = 16 channels  (per-token feature dimension)
+
+Visualizations
+--------------
+1. token_energy_sorted  - token L2 norms sorted descending.
+                          Shows how many tokens carry signal vs are near-zero.
+2. pca_scatter          - 2-D PCA scatter of all T tokens, coloured by energy.
+                          Clusters = groups of tokens with similar features.
+3. channel_correlation  - 16x16 Pearson correlation heatmap between channels.
+4. channel_histograms   - one histogram per channel (value distribution).
+5. summary.png          - all four panels combined in one figure.
+"""
+
 import csv
 import json
 import math
@@ -5,127 +23,51 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
 
 
-def _normalize_01(x: np.ndarray, eps: float = 1e-8) -> np.ndarray:
-    x = x.astype(np.float32)
-    mn = float(x.min())
-    mx = float(x.max())
-    return (x - mn) / (mx - mn + eps)
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _tokens(latent: torch.Tensor) -> np.ndarray:
+    """Return float32 numpy [T, C] from a [1,T,C] or [T,C] tensor."""
+    t = latent.detach().float().cpu()
+    if t.ndim == 3:
+        t = t[0]
+    return t.numpy()
 
 
-def _to_uint8_image(x: np.ndarray) -> np.ndarray:
-    x = np.clip(x, 0.0, 1.0)
-    return (x * 255.0).round().astype(np.uint8)
+# ---------------------------------------------------------------------------
+# Stats
+# ---------------------------------------------------------------------------
 
-
-def _latent_tokens(latent: torch.Tensor) -> torch.Tensor:
-    if latent.ndim == 3:
-        if latent.shape[0] != 1:
-            raise ValueError(f"expected B=1 for latent with shape [B,T,C], got {tuple(latent.shape)}")
-        return latent[0]
-    if latent.ndim == 2:
-        return latent
-    raise ValueError(f"expected latent shape [1,T,C] or [T,C], got {tuple(latent.shape)}")
-
-
-def _project_planes(latent: torch.Tensor) -> tuple[dict, dict]:
-    tokens = _latent_tokens(latent).detach().float().cpu()
-    t, c = tokens.shape
-    side = math.ceil(t ** (1.0 / 3.0))
-    total = side ** 3
-    if total != t:
-        padded = torch.zeros((total, c), dtype=tokens.dtype)
-        padded[:t] = tokens
-    else:
-        padded = tokens
-    grid = padded.reshape(side, side, side, c)
-    planes = {
-        "xy": grid.mean(dim=2).permute(2, 0, 1),
-        "xz": grid.mean(dim=1).permute(2, 0, 1),
-        "yz": grid.mean(dim=0).permute(2, 0, 1),
-    }
-    meta = {
-        "token_count": int(t),
-        "channels": int(c),
-        "cube_side": int(side),
-        "padded_tokens": int(total - t),
-    }
-    return planes, meta
-
-
-def energy_map(plane_chw: torch.Tensor) -> np.ndarray:
-    e = torch.linalg.norm(plane_chw, dim=0)
-    return _normalize_01(e.numpy())
-
-
-def pca_rgb(plane_chw: torch.Tensor) -> np.ndarray:
-    c, h, w = plane_chw.shape
-    x = plane_chw.reshape(c, h * w).T
-    x = x - x.mean(0, keepdim=True)
-    q = min(3, min(x.shape))
-    if q == 0:
-        return np.zeros((h, w, 3), dtype=np.float32)
-    _, _, v = torch.pca_lowrank(x, q=q)
-    y = x @ v[:, :q]
-    if q < 3:
-        y = torch.cat([y, torch.zeros((y.shape[0], 3 - q), dtype=y.dtype)], dim=1)
-    y = y.reshape(h, w, 3).permute(2, 0, 1).numpy()
-    y = _normalize_01(y).transpose(1, 2, 0)
-    return y
-
-
-def channel_grid(plane_chw: torch.Tensor, k: int = 16) -> np.ndarray:
-    c, h, w = plane_chw.shape
-    k = max(1, min(k, c))
-    channels = plane_chw[:k].numpy()
-    channels = np.stack([_normalize_01(ch) for ch in channels], axis=0)
-    cols = int(math.ceil(math.sqrt(k)))
-    rows = int(math.ceil(k / cols))
-    canvas = np.zeros((rows * h, cols * w), dtype=np.float32)
-    for i in range(k):
-        r, col = divmod(i, cols)
-        canvas[r * h:(r + 1) * h, col * w:(col + 1) * w] = channels[i]
-    return canvas
-
-
-def _hist_entropy(x: np.ndarray, bins: int = 64, eps: float = 1e-12) -> float:
-    hist, _ = np.histogram(x.reshape(-1), bins=bins, range=(0.0, 1.0), density=False)
-    p = hist.astype(np.float64)
-    p = p / max(float(p.sum()), eps)
+def compute_latent_stats(tokens: np.ndarray) -> dict:
+    energy = np.linalg.norm(tokens, axis=-1)
+    corr = np.corrcoef(tokens.T)
+    triu_idx = np.triu_indices(corr.shape[0], k=1)
+    off_diag = corr[triu_idx]
+    p_hist, _ = np.histogram(energy / (energy.max() + 1e-8), bins=64)
+    p = p_hist.astype(np.float64)
+    p = p / max(p.sum(), 1e-12)
     p = p[p > 0]
-    return float(-(p * np.log2(p + eps)).sum())
-
-
-def _corr(a: np.ndarray, b: np.ndarray) -> float:
-    a1 = a.reshape(-1).astype(np.float64)
-    b1 = b.reshape(-1).astype(np.float64)
-    if np.std(a1) < 1e-12 or np.std(b1) < 1e-12:
-        return 0.0
-    return float(np.corrcoef(a1, b1)[0, 1])
-
-
-def compute_triplane_stats(latent: torch.Tensor) -> dict:
-    planes, meta = _project_planes(latent)
-    energies = {k: energy_map(v) for k, v in planes.items()}
-    tok = _latent_tokens(latent).detach().float().cpu().numpy()
-    stats = {
-        "token_count": meta["token_count"],
-        "channels": meta["channels"],
-        "cube_side": meta["cube_side"],
-        "padded_tokens": meta["padded_tokens"],
-        "mean_abs": float(np.mean(np.abs(tok))),
-        "sparsity_tau_1e2": float(np.mean(np.abs(tok) < 1e-2)),
-        "plane_entropy_xy": _hist_entropy(energies["xy"]),
-        "plane_entropy_xz": _hist_entropy(energies["xz"]),
-        "plane_entropy_yz": _hist_entropy(energies["yz"]),
-        "corr_xy_xz": _corr(energies["xy"], energies["xz"]),
-        "corr_xy_yz": _corr(energies["xy"], energies["yz"]),
-        "corr_xz_yz": _corr(energies["xz"], energies["yz"]),
+    entropy = float(-(p * np.log2(p + 1e-12)).sum())
+    return {
+        "token_count": int(tokens.shape[0]),
+        "channels": int(tokens.shape[1]),
+        "mean_abs": float(np.mean(np.abs(tokens))),
+        "std": float(np.std(tokens)),
+        "sparsity_tau_1e2": float(np.mean(np.abs(tokens) < 1e-2)),
+        "energy_median": float(np.median(energy)),
+        "energy_p90": float(np.percentile(energy, 90)),
+        "energy_entropy": entropy,
+        "channel_corr_mean_abs": float(np.mean(np.abs(off_diag))),
+        "channel_corr_max_abs": float(np.max(np.abs(off_diag))),
     }
-    return stats
 
+
+# ---------------------------------------------------------------------------
+# CSV helper
+# ---------------------------------------------------------------------------
 
 def append_csv_row(csv_path: Path, row_dict: dict) -> None:
     csv_path = Path(csv_path)
@@ -138,29 +80,100 @@ def append_csv_row(csv_path: Path, row_dict: dict) -> None:
         w.writerow(row_dict)
 
 
-def _save_rgb(path: Path, x: np.ndarray) -> None:
-    Image.fromarray(_to_uint8_image(x), mode="RGB").save(path)
+# ---------------------------------------------------------------------------
+# Summary figure (all panels in one PNG)
+# ---------------------------------------------------------------------------
+
+def plot_summary_figure(tokens: np.ndarray, sample_id: str):
+    import matplotlib.pyplot as plt
+    from matplotlib.gridspec import GridSpec
+
+    T, C = tokens.shape
+    energy = np.linalg.norm(tokens, axis=-1)
+
+    fig = plt.figure(figsize=(16, 10))
+    fig.suptitle(
+        f"Latent token analysis  —  {sample_id}  [{T} tokens × {C} channels]",
+        fontsize=13,
+    )
+    gs = GridSpec(2, 3, figure=fig, hspace=0.45, wspace=0.38)
+
+    # Panel 1 — token energy sorted
+    ax1 = fig.add_subplot(gs[0, 0])
+    energy_sorted = np.sort(energy)[::-1]
+    ax1.fill_between(np.arange(len(energy_sorted)), energy_sorted,
+                     alpha=0.75, color="steelblue")
+    ax1.axhline(float(np.median(energy)), color="tomato", linewidth=1.3,
+                linestyle="--", label=f"median = {np.median(energy):.2f}")
+    ax1.set_xlabel("Token rank (sorted by energy)")
+    ax1.set_ylabel("L2 norm")
+    ax1.set_title("Token energy (sorted)")
+    ax1.legend(fontsize=8)
+
+    # Panel 2 — PCA scatter
+    ax2 = fig.add_subplot(gs[0, 1])
+    x_t = torch.from_numpy(tokens)
+    x_t = x_t - x_t.mean(0, keepdim=True)
+    _, _, v = torch.pca_lowrank(x_t, q=min(3, min(x_t.shape)))
+    proj = (x_t @ v[:, :2]).numpy()
+    energy_norm = (energy - energy.min()) / (energy.max() - energy.min() + 1e-8)
+    sc = ax2.scatter(proj[:, 0], proj[:, 1], c=energy_norm, cmap="viridis",
+                     s=1.2, alpha=0.55, linewidths=0)
+    plt.colorbar(sc, ax=ax2, label="token L2 norm (scaled)")
+    ax2.set_xlabel("PC 1")
+    ax2.set_ylabel("PC 2")
+    ax2.set_title("Token PCA scatter (8 192 tokens)")
+
+    # Panel 3 — channel correlation heatmap
+    ax3 = fig.add_subplot(gs[0, 2])
+    corr = np.corrcoef(tokens.T)
+    im = ax3.imshow(corr, vmin=-1, vmax=1, cmap="RdBu_r", aspect="auto")
+    plt.colorbar(im, ax=ax3, label="Pearson r")
+    ax3.set_xlabel("Channel")
+    ax3.set_ylabel("Channel")
+    ax3.set_xticks(range(C))
+    ax3.set_yticks(range(C))
+    ax3.tick_params(labelsize=7)
+    ax3.set_title("Channel correlation matrix")
+
+    # Panel 4 — per-channel histograms (spans full bottom row)
+    cols_h = 8
+    rows_h = math.ceil(C / cols_h)
+    inner_gs = gs[1, :].subgridspec(rows_h, cols_h, hspace=0.65, wspace=0.45)
+    for i in range(C):
+        r, c_ = divmod(i, cols_h)
+        ax = fig.add_subplot(inner_gs[r, c_])
+        ax.hist(tokens[:, i], bins=35, color="mediumslateblue",
+                edgecolor="none", alpha=0.85)
+        ax.set_title(f"ch {i}", fontsize=7)
+        ax.tick_params(labelsize=6)
+
+    return fig
 
 
-def _save_gray(path: Path, x: np.ndarray) -> None:
-    Image.fromarray(_to_uint8_image(x), mode="L").save(path)
+# ---------------------------------------------------------------------------
+# Main entry point called by TripoSplatPipeline
+# ---------------------------------------------------------------------------
 
+def save_latent_debug_artifacts(latent: torch.Tensor, out_dir: Path,
+                                sample_id: str, dpi: int = 130) -> dict:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
-def save_latent_debug_artifacts(latent: torch.Tensor, out_dir: Path, sample_id: str, channel_grid_k: int = 16) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    planes, meta = _project_planes(latent)
-    stats = compute_triplane_stats(latent)
+    tokens = _tokens(latent)
+    stats = compute_latent_stats(tokens)
 
-    for name, plane in planes.items():
-        _save_gray(out_dir / f"{name}_energy.png", energy_map(plane))
-        _save_rgb(out_dir / f"{name}_pca.png", pca_rgb(plane))
-        _save_gray(out_dir / f"{name}_channels_k{channel_grid_k}.png", channel_grid(plane, k=channel_grid_k))
+    fig = plot_summary_figure(tokens, sample_id)
+    fig.savefig(out_dir / "summary.png", dpi=dpi)
+    plt.close(fig)
 
     with (out_dir / "latent_meta.json").open("w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
-
+        json.dump({"token_count": stats["token_count"],
+                   "channels": stats["channels"]}, f, indent=2)
     with (out_dir / "triplane_stats.json").open("w", encoding="utf-8") as f:
         json.dump(stats, f, indent=2)
 
@@ -169,4 +182,3 @@ def save_latent_debug_artifacts(latent: torch.Tensor, out_dir: Path, sample_id: 
     append_csv_row(out_dir.parent / "triplane_stats.csv", row)
 
     return stats
-
