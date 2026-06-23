@@ -58,6 +58,16 @@ pip install gradio
 python run_gradio.py
 ```
 
+## Experiments
+
+Point-budget tradeoff (runtime/file-size curves vs Gaussian count):
+
+```bash
+python experiments/point_budget_tradeoff/run_tradeoff.py --limit 3 --show-progress --save-exports
+```
+
+See `experiments/point_budget_tradeoff/README.md` for outputs and report-ready metrics.
+
 ## License
 TripoSplat code and weight models are released under the [MIT License](https://github.com/VAST-AI-Research/TripoSplat/blob/main/LICENSE).
 
