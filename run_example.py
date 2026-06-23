@@ -13,7 +13,8 @@ pipe = TripoSplatPipeline(
     device                 = "cuda",
 )
 
-INPUT = "static/example_inputs/building_stone_house.webp"
+#INPUT = "static/example_inputs/building_stone_house.webp"
+INPUT = "static/example_inputs/01_bigmac.png"
 
 
 # ---------------------------------------------------------------------------

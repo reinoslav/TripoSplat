@@ -2,6 +2,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import safetensors.torch
+from pathlib import Path
+from typing import Optional
 from PIL import Image, ImageFilter
 from torchvision import transforms
 from tqdm.auto import tqdm
@@ -543,7 +545,9 @@ class TripoSplatPipeline:
     @torch.no_grad()
     def run(self, image, seed: int = 42, steps: int = 20, guidance_scale: float = 3.0,
             shift: float = 3.0, num_gaussians=262144, erode_radius: int = 1,
-            show_progress: bool = False, callback=None):
+            show_progress: bool = False, callback=None,
+            save_latent_debug: bool = False, latent_debug_dir: str = "experiments/triplane_viz/results",
+            sample_id: Optional[str] = None):
         """
         Args:
             image: Input image. Accepts a file path / PIL.Image / torch.Tensor
@@ -576,6 +580,10 @@ class TripoSplatPipeline:
             callback: Optional `fn(step, total)` invoked after each sampler step.
                 Useful for external progress UIs (e.g. ComfyUI's
                 `ProgressBar.update`).
+            save_latent_debug: If `True`, save the sampled latent tensor and,
+                when available, visualization artifacts under `latent_debug_dir`.
+            latent_debug_dir: Root directory for latent debug artifacts.
+            sample_id: Optional folder name for this sample in the debug output.
 
         Returns:
             `(gaussian, prepared_image)` for an `int` `num_gaussians`, or
@@ -593,6 +601,24 @@ class TripoSplatPipeline:
         cond = self.encode_image(prepared, generator=gen)
         out = self.sample_latent(cond, steps=steps, guidance_scale=guidance_scale, shift=shift,
                                  generator=gen, show_progress=show_progress, callback=callback)
+        if save_latent_debug:
+            sid = sample_id
+            if sid is None:
+                if isinstance(image, (str, bytes)) or hasattr(image, "__fspath__"):
+                    sid = Path(str(image)).stem
+                else:
+                    sid = "sample"
+            sid = str(sid).replace("/", "_").replace("\\", "_")
+            sample_dir = Path(latent_debug_dir) / sid
+            sample_dir.mkdir(parents=True, exist_ok=True)
+            latent = out["latent"].detach().float().cpu()
+            torch.save(latent, sample_dir / "latent.pt")
+            try:
+                from experiments.triplane_viz.viz_utils import save_latent_debug_artifacts
+
+                save_latent_debug_artifacts(latent=latent, out_dir=sample_dir, sample_id=sid)
+            except Exception as exc:
+                print(f"[TripoSplatPipeline] latent visualization skipped: {exc}")
         gaussians = [self.decode_latent(out['latent'], num_gaussians=n) for n in counts]
         if isinstance(num_gaussians, (list, tuple)):
             return gaussians, prepared

@@ -58,6 +58,16 @@ pip install gradio
 python run_gradio.py
 ```
 
+## Experiments
+
+Triplane-style latent feature-map visualization (with CSV metrics):
+
+```bash
+python experiments/triplane_viz/run_batch.py --limit 4 --show-progress
+```
+
+See `experiments/triplane_viz/README.md` for output files and details.
+
 ## License
 TripoSplat code and weight models are released under the [MIT License](https://github.com/VAST-AI-Research/TripoSplat/blob/main/LICENSE).
 
